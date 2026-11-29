@@ -43,6 +43,8 @@ const groupInclude = {
       qris: true,
       // Untuk info "siswa tambahan tidak dapat diskon" di halaman pendaftar
       discountEnabled: true,
+      // Pilihan jenjang saat admin mengubah jenjang rombongan
+      level: true,
     },
   },
   user: { select: { id: true, name: true, username: true, email: true } },
@@ -446,6 +448,83 @@ export const adminExportGroupAccounts = async (groupId, res) => {
 
 // ACC pembayaran kolektif: buat akun (User), registrasi APPROVED, dan
 // profil peserta CBT untuk tiap siswa di pembayaran tsb.
+// Admin mengubah jenjang satu rombongan sekaligus (jenjang dalam satu
+// pendaftaran kolektif harus sama). Jenjang pendaftaran semua siswanya ikut
+// diubah, dan penugasan ujian jenjang lama di lomba ini dilepas. Ditolak kalau
+// ada siswa yang sudah mulai mengerjakan ujian berjenjang di lomba ini.
+export const adminUpdateGroupLevel = async (groupId, body) => {
+  const nextLevel = String(body?.level ?? '').trim();
+  const group = await prisma.collectiveGroup.findUnique({
+    where: { id: groupId },
+    include: { competition: { select: { level: true } }, students: true },
+  });
+  if (!group) throw notFound();
+
+  const badRequest = (message) => {
+    const error = new Error(message);
+    error.status = 400;
+    return error;
+  };
+  if (!group.competition.level.includes(nextLevel)) {
+    throw badRequest(`Jenjang "${nextLevel}" tidak tersedia di lomba ini`);
+  }
+  if (group.level === nextLevel) return { level: nextLevel, removedAssignments: 0 };
+
+  // Satu pendaftar hanya boleh punya satu rombongan per jenjang per lomba
+  const duplicate = await prisma.collectiveGroup.findFirst({
+    where: {
+      userId: group.userId,
+      competitionId: group.competitionId,
+      level: nextLevel,
+      id: { not: group.id },
+    },
+    select: { id: true },
+  });
+  if (duplicate) {
+    throw badRequest(
+      `Pendaftar ini sudah punya rombongan jenjang ${nextLevel} di lomba ini. Tambahkan siswanya ke rombongan tersebut.`,
+    );
+  }
+
+  const registrationIds = group.students.map((s) => s.registrationId).filter(Boolean);
+  const registrations = await prisma.registration.findMany({
+    where: { id: { in: registrationIds } },
+    select: { userId: true },
+  });
+  const userIds = [...new Set(registrations.map((r) => r.userId))];
+
+  const started = await prisma.examAttempt.findFirst({
+    where: {
+      userId: { in: userIds },
+      exam: { competitionId: group.competitionId, level: { not: null } },
+    },
+    select: { id: true },
+  });
+  if (started) {
+    throw badRequest(
+      'Ada siswa di rombongan ini yang sudah mengerjakan ujian jenjang lama, jadi jenjangnya tidak bisa diubah lagi',
+    );
+  }
+
+  return prisma.$transaction(async (tx) => {
+    await tx.collectiveGroup.update({ where: { id: group.id }, data: { level: nextLevel } });
+    await tx.registration.updateMany({
+      where: { id: { in: registrationIds } },
+      data: { level: nextLevel },
+    });
+    const removed = await tx.examAssignment.deleteMany({
+      where: {
+        participant: { userId: { in: userIds } },
+        exam: {
+          competitionId: group.competitionId,
+          AND: [{ level: { not: null } }, { level: { not: nextLevel } }],
+        },
+      },
+    });
+    return { level: nextLevel, removedAssignments: removed.count };
+  });
+};
+
 export const adminUpdatePaymentStatus = async (paymentId, body) => {
   const { status, rejectionReason } = parseOrThrow(paymentStatusSchema, body);
 

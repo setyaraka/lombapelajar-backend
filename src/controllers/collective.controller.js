@@ -84,6 +84,14 @@ export const adminDetail = async (req, res) => {
   }
 };
 
+export const adminUpdateGroupLevel = async (req, res) => {
+  try {
+    res.json(await service.adminUpdateGroupLevel(req.params.groupId, req.body));
+  } catch (err) {
+    handleError(res, err);
+  }
+};
+
 export const adminUpdatePaymentStatus = async (req, res) => {
   try {
     res.json(await service.adminUpdatePaymentStatus(req.params.paymentId, req.body));

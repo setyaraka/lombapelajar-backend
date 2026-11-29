@@ -1,5 +1,17 @@
 import prisma from '../lib/prisma.js';
 
+// Soal tanpa pilihan jawaban (diketik peserta)
+const isTextQuestion = (type) => type === 'SHORT_ANSWER' || type === 'ESSAY';
+
+// Isian singkat: "  Jakarta " == "jakarta" (spasi berlebih & huruf besar/kecil
+// diabaikan, termasuk spasi ganda di tengah).
+export const normalizeShortAnswer = (value) =>
+  String(value ?? '')
+    .normalize('NFKC')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+
 const IN_PROGRESS = 'IN_PROGRESS';
 const FINISHED = 'FINISHED';
 
@@ -73,25 +85,24 @@ const buildAttemptPayload = (attempt, exam, serverTime = new Date()) => {
     .map((questionId) => questionById.get(questionId))
     .filter(Boolean)
     .map((question) => {
-      // Soal ESSAY tidak punya "opsi" untuk dipilih peserta — options-nya di
-      // database cuma menyimpan satu ExamOption berisi kunci jawaban
+      // Soal isian singkat/esai tidak punya "opsi" untuk dipilih peserta —
+      // options-nya di database menyimpan kunci jawaban isian singkat
       // (isCorrect = true, dipakai calculateScore). Kalau ikut di-map seperti
       // tipe pilihan, kunci jawaban itu akan terkirim mentah ke payload
-      // peserta (kelihatan lewat network tab). Jadi khusus ESSAY, options
-      // selalu dikosongkan di sini.
+      // peserta (kelihatan lewat network tab). Jadi untuk dua tipe ini
+      // options selalu dikosongkan di sini.
       const orderedOptionIds =
         optionOrder[question.id] || question.options.map((option) => option.id);
       const optionById = new Map(question.options.map((option) => [option.id, option]));
-      const options =
-        question.type === 'ESSAY'
-          ? []
-          : orderedOptionIds
-              .map((optionId) => optionById.get(optionId))
-              .filter(Boolean)
-              .map((option) => ({
-                id: option.id,
-                text: option.text,
-              }));
+      const options = isTextQuestion(question.type)
+        ? []
+        : orderedOptionIds
+            .map((optionId) => optionById.get(optionId))
+            .filter(Boolean)
+            .map((option) => ({
+              id: option.id,
+              text: option.text,
+            }));
 
       return {
         id: question.id,
@@ -135,21 +146,41 @@ const buildAttemptPayload = (attempt, exam, serverTime = new Date()) => {
   };
 };
 
-// Menilai satu jawaban terhadap satu soal. Untuk ESSAY, penilaian otomatis
-// memakai exact-match (byte-exact, tanpa normalisasi huruf besar/kecil atau
-// spasi) terhadap kunci jawaban yang disimpan sebagai satu ExamOption dengan
-// isCorrect = true untuk soal tsb. Kalau admin belum mengisi kunci jawaban,
-// isCorrect/pointsEarned dikembalikan null (belum bisa dinilai otomatis) —
-// admin bisa mengisi/mengoreksi lewat gradeEssayAnswer di admin-cbt.service.js.
+// Menilai satu jawaban terhadap satu soal.
+// - ESSAY: selalu dinilai manual oleh admin (gradeEssayAnswer di
+//   admin-cbt.service.js), jadi di sini dikembalikan null = belum dinilai.
+// - SHORT_ANSWER: dicocokkan dengan salah satu kunci (ExamOption isCorrect),
+//   huruf besar/kecil & spasi berlebih diabaikan. Admin tetap bisa
+//   mengoreksi manual kalau ada jawaban benar yang tidak tercantum di kunci.
+// - SINGLE/MULTIPLE_CHOICE: pilihan harus persis sama dengan kunci (untuk
+//   MULTIPLE_CHOICE berarti semua kunci dipilih, tidak lebih) - selain itu 0.
 const gradeAnswer = (question, rawAnswer) => {
   if (question.type === 'ESSAY') {
-    const answerKey = question.options.find((option) => option.isCorrect)?.text;
-    if (answerKey === undefined || answerKey === null) {
-      return { isCorrect: null, pointsEarned: null };
-    }
+    // Jawaban kosong langsung 0, tidak perlu menunggu koreksi admin
+    const blank = typeof rawAnswer !== 'string' || rawAnswer.trim() === '';
+    return blank ? { isCorrect: false, pointsEarned: 0 } : { isCorrect: null, pointsEarned: null };
+  }
 
-    const submitted = typeof rawAnswer === 'string' ? rawAnswer : '';
-    const isCorrect = submitted === answerKey;
+  if (question.type === 'SHORT_ANSWER') {
+    const keys = question.options
+      .filter((option) => option.isCorrect)
+      .map((option) => normalizeShortAnswer(option.text))
+      .filter(Boolean);
+    if (keys.length === 0) return { isCorrect: null, pointsEarned: null };
+
+    const submitted = normalizeShortAnswer(typeof rawAnswer === 'string' ? rawAnswer : '');
+    const isCorrect = submitted !== '' && keys.includes(submitted);
+    return { isCorrect, pointsEarned: isCorrect ? question.points : 0 };
+  }
+
+  // Benar/Salah: jawaban = { [idPernyataan]: true|false }. Nilai penuh hanya
+  // kalau semua pernyataan dijawab dan semuanya cocok dengan kunci.
+  if (question.type === 'TRUE_FALSE') {
+    const answerMap =
+      rawAnswer && typeof rawAnswer === 'object' && !Array.isArray(rawAnswer) ? rawAnswer : {};
+    const isCorrect =
+      question.options.length > 0 &&
+      question.options.every((option) => answerMap[option.id] === option.isCorrect);
     return { isCorrect, pointsEarned: isCorrect ? question.points : 0 };
   }
 
@@ -271,6 +302,19 @@ export const startAttempt = async (userId, { examId, competitionId }) => {
       const error = new Error('You are not allowed to take this exam');
       error.status = 403;
       throw error;
+    }
+
+    // Ujian berjenjang hanya untuk peserta dengan jenjang pendaftaran yang sama
+    if (exam.level) {
+      const levelReg = await tx.registration.findFirst({
+        where: { userId, competitionId: exam.competitionId },
+        select: { level: true },
+      });
+      if (levelReg?.level !== exam.level) {
+        const error = new Error(`Ujian ini khusus peserta jenjang ${exam.level}`);
+        error.status = 403;
+        throw error;
+      }
     }
 
     const runningAttempt = await tx.examAttempt.findFirst({

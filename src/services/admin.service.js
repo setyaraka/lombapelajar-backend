@@ -3,7 +3,7 @@ import { mapRegistrationStatus, toRegistrationStatus } from '../helper/normalize
 import prisma from '../lib/prisma.js';
 
 export const getAllRegistrations = async (query) => {
-  const { page = 1, perPage = 10, search = '', status = '' } = query;
+  const { page = 1, perPage = 10, search = '', status = '', type = '' } = query;
 
   const where = {
     AND: [
@@ -18,6 +18,9 @@ export const getAllRegistrations = async (query) => {
           }
         : {},
       toRegistrationStatus(status) ? { status: toRegistrationStatus(status) } : {},
+      // Jenis pendaftaran: individu vs siswa dari pendaftaran kolektif
+      type === 'individual' ? { collectiveStudent: { is: null } } : {},
+      type === 'collective' ? { collectiveStudent: { isNot: null } } : {},
     ],
   };
 
@@ -53,6 +56,8 @@ export const getAllRegistrations = async (query) => {
       username: r.user.username,
       school: r.user.school,
       level: r.level,
+      // Pilihan jenjang lomba ini (untuk fitur ubah jenjang oleh admin)
+      competitionLevels: r.competition.level,
       mentorName: r.mentorName,
       competition: r.competition.title,
       proofUrl: payment?.fileKey ?? r.paymentProof?.fileKey ?? null,
@@ -116,6 +121,55 @@ export const getRegistrationDetail = async (id) => {
       paymentProof: true,
       collectiveStudent: { include: { group: true } },
     },
+  });
+};
+
+// Admin mengoreksi jenjang pendaftaran individu (mis. siswa SMA salah pilih
+// SMP). Penugasan ujian jenjang lama di lomba ini dicabut supaya peserta tidak
+// tetap mendapat ujian yang salah; ditolak kalau peserta sudah mulai
+// mengerjakan ujian berjenjang di lomba ini (nilai & ranking sudah tercatat).
+export const updateRegistrationLevel = async (id, level) => {
+  const nextLevel = String(level ?? '').trim();
+  const registration = await prisma.registration.findUnique({
+    where: { id },
+    include: { competition: true, collectiveStudent: true },
+  });
+  if (!registration) throw new Error('Pendaftaran tidak ditemukan');
+  if (registration.collectiveStudent) {
+    throw new Error(
+      'Jenjang siswa kolektif mengikuti jenjang rombongannya, tidak bisa diubah per siswa',
+    );
+  }
+  if (!registration.competition.level.includes(nextLevel)) {
+    throw new Error(`Jenjang "${nextLevel}" tidak tersedia di lomba ini`);
+  }
+  if (registration.level === nextLevel) return { level: nextLevel, removedAssignments: 0 };
+
+  const startedAttempt = await prisma.examAttempt.findFirst({
+    where: {
+      userId: registration.userId,
+      exam: { competitionId: registration.competitionId, level: { not: null } },
+    },
+    select: { id: true },
+  });
+  if (startedAttempt) {
+    throw new Error(
+      'Peserta sudah mengerjakan ujian jenjang lama di lomba ini, jadi jenjangnya tidak bisa diubah lagi',
+    );
+  }
+
+  return prisma.$transaction(async (tx) => {
+    await tx.registration.update({ where: { id }, data: { level: nextLevel } });
+    const removed = await tx.examAssignment.deleteMany({
+      where: {
+        participant: { userId: registration.userId },
+        exam: {
+          competitionId: registration.competitionId,
+          AND: [{ level: { not: null } }, { level: { not: nextLevel } }],
+        },
+      },
+    });
+    return { level: nextLevel, removedAssignments: removed.count };
   });
 };
 

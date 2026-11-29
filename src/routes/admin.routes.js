@@ -10,12 +10,14 @@ router.use(authMiddleware, adminOnly);
 
 router.get('/registrations', ctrl.list);
 router.get('/registrations/:id', ctrl.detail);
+router.patch('/registrations/:id/level', ctrl.updateLevel);
 router.patch('/participants/:id/status', ctrl.updateStatus);
 
 // Pendaftaran kolektif
 router.get('/collective', collectiveCtrl.adminList);
 router.get('/collective/:groupId', collectiveCtrl.adminDetail);
 router.get('/collective/:groupId/accounts/export', collectiveCtrl.adminExportAccounts);
+router.patch('/collective/:groupId/level', collectiveCtrl.adminUpdateGroupLevel);
 router.patch('/collective/payments/:paymentId/status', collectiveCtrl.adminUpdatePaymentStatus);
 
 export default router;

@@ -102,6 +102,10 @@ model Exam {
   id               String        @id @default(uuid())
   competitionId    String?
   stageId          String?
+  // Jenjang peserta ujian ini (salah satu Competition.level, mis. "SD").
+  // Null = untuk semua jenjang. Ranking & kelulusan dihitung per
+  // (tahap + lomba + jenjang), lihat recomputeStageRanking.
+  level            String?
   title            String
   description      String?
   startAt          DateTime
@@ -395,10 +399,15 @@ enum Role {
   PESERTA
 }
 
+// SINGLE_CHOICE: 1 kunci; MULTIPLE_CHOICE: >1 kunci (nilai penuh hanya kalau
+// semua kunci dipilih); SHORT_ANSWER: isian singkat, dinilai otomatis dari
+// satu/lebih kunci (ExamOption isCorrect); ESSAY: dinilai manual oleh admin.
 enum QuestionType {
   SINGLE_CHOICE
   MULTIPLE_CHOICE
+  SHORT_ANSWER
   ESSAY
+  TRUE_FALSE
 }
 
 enum ExamAttemptStatus {

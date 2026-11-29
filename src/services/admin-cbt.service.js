@@ -29,6 +29,90 @@ const toExamWindow = (payload) => {
   return { startAt, endAt };
 };
 
+const badRequest = (message) => {
+  const error = new Error(message);
+  error.status = 400;
+  return error;
+};
+
+const CHOICE_TYPES = ['SINGLE_CHOICE', 'MULTIPLE_CHOICE'];
+
+// Merapikan & memvalidasi opsi sesuai tipe soal:
+// - Pilihan ganda: 3-5 opsi (A-E), tepat 1 kunci.
+// - Pilihan ganda kompleks: 3-5 opsi, minimal 2 kunci.
+// - Isian singkat: 1-5 jawaban yang diterima (semua tersimpan sebagai kunci).
+// - Esai: tanpa opsi (dinilai manual).
+const normalizeQuestionOptions = (type, rawOptions = []) => {
+  const options = rawOptions
+    .map((option) => ({ ...option, text: String(option.text ?? '').trim() }))
+    .filter((option) => option.text !== '');
+
+  if (type === 'ESSAY') return [];
+
+  if (type === 'SHORT_ANSWER') {
+    if (options.length < 1) throw badRequest('Isi minimal 1 jawaban benar untuk isian singkat');
+    if (options.length > 5) throw badRequest('Jawaban benar isian singkat maksimal 5');
+    return options.map((option, index) => ({
+      text: option.text,
+      isCorrect: true,
+      position: index,
+    }));
+  }
+
+  // Benar/Salah: tiap opsi = satu pernyataan, isCorrect = kuncinya
+  // (true = "Benar", false = "Salah").
+  if (type === 'TRUE_FALSE') {
+    if (options.length < 2 || options.length > 10) {
+      throw badRequest('Soal Benar/Salah harus punya 2 sampai 10 pernyataan');
+    }
+    return options.map((option, index) => ({
+      text: option.text,
+      isCorrect: Boolean(option.isCorrect),
+      position: index,
+    }));
+  }
+
+  if (CHOICE_TYPES.includes(type)) {
+    if (options.length < 3 || options.length > 5) {
+      throw badRequest('Opsi jawaban harus 3 sampai 5 (A-E)');
+    }
+    const correct = options.filter((option) => option.isCorrect).length;
+    if (type === 'SINGLE_CHOICE' && correct !== 1) {
+      throw badRequest('Pilihan ganda harus punya tepat 1 jawaban benar');
+    }
+    if (type === 'MULTIPLE_CHOICE' && correct < 2) {
+      throw badRequest('Pilihan ganda kompleks harus punya minimal 2 jawaban benar');
+    }
+    return options.map((option, index) => ({
+      text: option.text,
+      isCorrect: Boolean(option.isCorrect),
+      position: index,
+    }));
+  }
+
+  return options;
+};
+
+// Jumlah jawaban esai (attempt selesai) yang belum dinilai admin pada
+// sekumpulan ujian. Ranking & pengumuman harus menunggu ini 0.
+const countUngradedEssays = (examIds) =>
+  cbtRepository.prisma.examAnswer.count({
+    where: {
+      pointsEarned: null,
+      question: { type: 'ESSAY' },
+      attempt: { examId: { in: examIds }, status: 'FINISHED' },
+    },
+  });
+
+const ensureEssaysGraded = async (examIds) => {
+  const pending = await countUngradedEssays(examIds);
+  if (pending > 0) {
+    throw badRequest(
+      `Masih ada ${pending} jawaban esai yang belum dikoreksi. Koreksi dulu di Hasil Ujian.`,
+    );
+  }
+};
+
 const defaultQuestionPoints = (type, points) => {
   if (points !== undefined && points !== null) return points;
   return type === 'ESSAY' ? 5 : 3;
@@ -71,6 +155,14 @@ const passingStatus = (rank, passingCutoff) => {
   if (!rank || !passingCutoff) return null;
   return rank <= passingCutoff ? 'LULUS' : 'TIDAK_LULUS';
 };
+
+// Cutoff kelulusan untuk satu jenjang. Ranking dihitung per jenjang, tapi
+// untuk sekarang semua jenjang memakai angka yang sama dari tahap
+// (ExamStage.passingCutoff), mis. cutoff 10 = 10 besar SD & 10 besar SMP
+// lolos. Kalau nanti cutoff dibedakan per jenjang, cukup ubah fungsi ini.
+const cutoffFor = (stage, _level) => stage?.passingCutoff ?? null;
+
+const levelLabel = (level) => level || 'Semua Jenjang';
 
 const passingStatusLabel = (status) => {
   if (status === 'LULUS') return 'Lulus';
@@ -239,8 +331,22 @@ export const getExam = async (id) => {
   return exam;
 };
 
-export const createExam = (body) => {
+// Jenjang ujian harus salah satu jenjang lomba-nya (null = semua jenjang)
+const assertExamLevel = async (competitionId, level) => {
+  if (!level) return;
+  if (!competitionId) throw badRequest('Pilih lomba dulu sebelum menentukan jenjang ujian');
+  const competition = await cbtRepository.prisma.competition.findUnique({
+    where: { id: competitionId },
+    select: { level: true },
+  });
+  if (!competition?.level?.includes(level)) {
+    throw badRequest(`Jenjang "${level}" tidak tersedia di lomba ini`);
+  }
+};
+
+export const createExam = async (body) => {
   const payload = validate(examSchema, body);
+  await assertExamLevel(payload.competitionId, payload.level);
   const { startAt, endAt } = toExamWindow(payload);
   return cbtRepository.createExam({
     ...payload,
@@ -250,8 +356,15 @@ export const createExam = (body) => {
   });
 };
 
-export const updateExam = (id, body) => {
+export const updateExam = async (id, body) => {
   const payload = validate(examSchema.partial(), body);
+  if (payload.level !== undefined || payload.competitionId !== undefined) {
+    const current = await getExam(id);
+    const competitionId =
+      payload.competitionId !== undefined ? payload.competitionId : current.competitionId;
+    const level = payload.level !== undefined ? payload.level : current.level;
+    await assertExamLevel(competitionId, level);
+  }
   const window = payload.startAt && payload.durationMinutes ? toExamWindow(payload) : {};
   return cbtRepository.updateExam(id, {
     ...payload,
@@ -272,7 +385,7 @@ export const toggleExam = async (id, isActive) => {
 // Where clause tabel Manajemen Peserta - dipakai bareng oleh listParticipants
 // (paginated, buat tabel) dan listParticipantIds (semua id tanpa paginasi,
 // buat fitur "Pilih Semua").
-const buildParticipantWhere = ({ search, stageId, competitionId, assigned }) => ({
+const buildParticipantWhere = ({ search, stageId, competitionId, level, assigned }) => ({
   AND: [
     search
       ? {
@@ -287,7 +400,17 @@ const buildParticipantWhere = ({ search, stageId, competitionId, assigned }) => 
     // Participant tidak punya competitionId langsung - ditelusuri lewat
     // Registration milik User yang sama (lihat catatan di
     // cbtRepository.listParticipants).
-    competitionId ? { user: { registrations: { some: { competitionId } } } } : {},
+    // Lomba & jenjang dicek pada pendaftaran yang sama (jenjang menempel ke
+    // pendaftaran per lomba, bukan ke orangnya)
+    competitionId || level
+      ? {
+          user: {
+            registrations: {
+              some: { ...(competitionId ? { competitionId } : {}), ...(level ? { level } : {}) },
+            },
+          },
+        }
+      : {},
     // "Belum di-assign" disamakan dengan stageId kosong - di assignParticipants,
     // stageId peserta dan assignment ujiannya selalu di-set bersamaan, jadi
     // stageId null = representasi paling sederhana dari "belum diproses sama
@@ -298,9 +421,9 @@ const buildParticipantWhere = ({ search, stageId, competitionId, assigned }) => 
 });
 
 export const listParticipants = async (query) => {
-  const { page, perPage, skip, take, search, stageId, competitionId, assigned } =
+  const { page, perPage, skip, take, search, stageId, competitionId, level, assigned } =
     toPagination(query);
-  const where = buildParticipantWhere({ search, stageId, competitionId, assigned });
+  const where = buildParticipantWhere({ search, stageId, competitionId, level, assigned });
 
   const [data, total] = await Promise.all([
     cbtRepository.listParticipants({ where, skip, take }),
@@ -314,8 +437,8 @@ export const listParticipants = async (query) => {
 };
 
 export const listParticipantIds = async (query) => {
-  const { search, stageId, competitionId, assigned } = toPagination(query);
-  const where = buildParticipantWhere({ search, stageId, competitionId, assigned });
+  const { search, stageId, competitionId, level, assigned } = toPagination(query);
+  const where = buildParticipantWhere({ search, stageId, competitionId, level, assigned });
   const rows = await cbtRepository.listParticipantIds(where);
   return rows.map((row) => row.id);
 };
@@ -389,6 +512,40 @@ export const assignParticipants = async (body) => {
       select: { id: true },
     });
     participantIds = sourceParticipants.map((p) => p.id);
+
+    // Hanya yang Lulus di tahap sebelumnya: dilihat dari attempt FINISHED di
+    // ujian tahap itu (dibatasi ke lomba target kalau ada), rank vs cutoff
+    // per jenjang - sama dengan status Lulus di Hasil Ujian.
+    if (payload.onlyPassed && participantIds.length > 0) {
+      const sourceStage = await cbtRepository.prisma.examStage.findUnique({
+        where: { id: payload.sourceStageId },
+      });
+      const attempts = await cbtRepository.prisma.examAttempt.findMany({
+        where: {
+          status: 'FINISHED',
+          participantId: { in: participantIds },
+          exam: {
+            stageId: payload.sourceStageId,
+            ...(payload.competitionId ? { competitionId: payload.competitionId } : {}),
+          },
+        },
+        select: { participantId: true, rank: true, exam: { select: { level: true } } },
+      });
+      const passedIds = new Set(
+        attempts
+          .filter(
+            (attempt) =>
+              passingStatus(attempt.rank, cutoffFor(sourceStage, attempt.exam.level)) === 'LULUS',
+          )
+          .map((attempt) => attempt.participantId),
+      );
+      participantIds = participantIds.filter((id) => passedIds.has(id));
+      if (participantIds.length === 0) {
+        throw badRequest(
+          'Belum ada peserta yang Lulus di tahap sebelumnya. Pastikan cutoff sudah diisi dan ranking sudah dihitung di Hasil Ujian.',
+        );
+      }
+    }
   } else if (payload.stageId) {
     const stageParticipants = await cbtRepository.prisma.participant.findMany({
       where: { stageId: payload.stageId, isActive: true },
@@ -405,14 +562,6 @@ export const assignParticipants = async (body) => {
     );
     error.status = 400;
     throw error;
-  }
-
-  // Update participant stageId if target stageId is provided
-  if (payload.stageId) {
-    await cbtRepository.prisma.participant.updateMany({
-      where: { id: { in: participantIds } },
-      data: { stageId: payload.stageId },
-    });
   }
 
   let examIds = [];
@@ -439,14 +588,84 @@ export const assignParticipants = async (body) => {
     throw error;
   }
 
+  // Peserta hanya mendapat ujian sesuai jenjang pendaftarannya di lomba
+  // ujian itu (atau ujian "semua jenjang"). Kombinasi yang tidak cocok
+  // dilewati dan dilaporkan ke admin, bukan digagalkan semuanya.
+  const [examRows, participantRows] = await Promise.all([
+    cbtRepository.prisma.exam.findMany({
+      where: { id: { in: examIds } },
+      select: {
+        id: true,
+        title: true,
+        competitionId: true,
+        level: true,
+        competition: { select: { title: true } },
+      },
+    }),
+    cbtRepository.prisma.participant.findMany({
+      where: { id: { in: participantIds } },
+      select: {
+        id: true,
+        user: { select: { registrations: { select: { competitionId: true, level: true } } } },
+      },
+    }),
+  ]);
+  const levelOf = new Map(
+    participantRows.map((participant) => [
+      participant.id,
+      new Map((participant.user?.registrations || []).map((reg) => [reg.competitionId, reg.level])),
+    ]),
+  );
+
   const assignments = [];
+  const assignedParticipantIds = new Set();
+  let skipped = 0;
   for (const participantId of participantIds) {
-    for (const examId of examIds) {
-      assignments.push(await cbtRepository.upsertAssignment({ participantId, examId }));
+    for (const exam of examRows) {
+      if (exam.level && levelOf.get(participantId)?.get(exam.competitionId) !== exam.level) {
+        skipped += 1;
+        continue;
+      }
+      assignments.push(await cbtRepository.upsertAssignment({ participantId, examId: exam.id }));
+      assignedParticipantIds.add(participantId);
     }
   }
 
-  return { assigned: assignments.length };
+  if (assignments.length === 0) {
+    // Jelaskan ke admin kenapa tidak ada yang cocok: jenjang ujian yang
+    // dituju vs jenjang peserta terpilih di lomba ujian tersebut.
+    const examText = examRows
+      .map((exam) => `${exam.title} (${exam.level || 'semua jenjang'})`)
+      .join(', ');
+    const competitionIds = [...new Set(examRows.map((exam) => exam.competitionId))];
+    const levelCounts = new Map();
+    for (const participantId of participantIds) {
+      const levels = competitionIds.map((id) => levelOf.get(participantId)?.get(id) ?? null);
+      const label = levels.find(Boolean) || 'belum terdaftar di lomba ini';
+      levelCounts.set(label, (levelCounts.get(label) || 0) + 1);
+    }
+    const participantText = [...levelCounts.entries()]
+      .map(([label, count]) => `${label} (${count})`)
+      .join(', ');
+    const inactiveHint =
+      !payload.examIds?.length && !payload.examId
+        ? ' Catatan: ujian yang belum aktif (belum ada soal) tidak ikut di-assign.'
+        : '';
+    throw badRequest(
+      `Tidak ada peserta yang jenjangnya sesuai. Ujian yang dituju: ${examText}. Jenjang peserta: ${participantText}.${inactiveHint}`,
+    );
+  }
+
+  // Tahap peserta baru dipindah setelah ada ujian yang benar-benar di-assign
+  // (sebelumnya dipindah duluan, jadi tetap berubah walau assign gagal).
+  if (payload.stageId) {
+    await cbtRepository.prisma.participant.updateMany({
+      where: { id: { in: [...assignedParticipantIds] } },
+      data: { stageId: payload.stageId },
+    });
+  }
+
+  return { assigned: assignments.length, skipped };
 };
 
 export const listQuestions = (examId) => cbtRepository.listQuestions(examId);
@@ -454,11 +673,9 @@ export const listQuestions = (examId) => cbtRepository.listQuestions(examId);
 export const createQuestion = (body) => {
   const payload = validate(questionSchema, body);
   const points = defaultQuestionPoints(payload.type, payload.points);
-  // ESSAY tetap pakai `options` — bukan untuk pilihan jawaban, tapi menyimpan
-  // satu kunci jawaban (isCorrect: true) yang dipakai exact-match grading di
-  // calculateScore (exam.service.js). Payload untuk ESSAY dikirim frontend
-  // sebagai array 0-1 elemen, jadi tidak perlu dipaksa kosong di sini lagi.
-  const options = payload.options;
+  // SHORT_ANSWER memakai `options` untuk menyimpan jawaban-jawaban yang
+  // diterima (isCorrect: true); ESSAY tanpa opsi. Lihat gradeAnswer.
+  const options = normalizeQuestionOptions(payload.type, payload.options);
 
   return cbtRepository.prisma.$transaction(async (tx) => {
     const question = await tx.examQuestion.create({
@@ -507,6 +724,23 @@ export const updateQuestion = (id, body) => {
     : payload.points;
 
   return cbtRepository.prisma.$transaction(async (tx) => {
+    // Opsi divalidasi terhadap tipe soal (tipe baru kalau ikut diubah)
+    if (payload.options || payload.type) {
+      const current = await tx.examQuestion.findUnique({
+        where: { id },
+        include: { options: { orderBy: { position: 'asc' } } },
+      });
+      if (!current) {
+        const error = new Error('Soal tidak ditemukan');
+        error.status = 404;
+        throw error;
+      }
+      payload.options = normalizeQuestionOptions(
+        payload.type ?? current.type,
+        payload.options ?? current.options,
+      );
+    }
+
     if (payload.options) {
       await tx.examOption.deleteMany({ where: { questionId: id } });
     }
@@ -520,8 +754,7 @@ export const updateQuestion = (id, body) => {
         ...(payload.position !== undefined ? { position: payload.position } : {}),
         ...(payload.options
           ? {
-              // Sama seperti createQuestion: ESSAY memakai `options` untuk
-              // menyimpan kunci jawaban, jadi tidak lagi dipaksa kosong di sini.
+              // Sudah dinormalisasi sesuai tipe (lihat normalizeQuestionOptions)
               options: {
                 create: payload.options.map((option, index) => ({
                   text: option.text,
@@ -583,12 +816,28 @@ export const getResults = async (query) => {
     cbtRepository.countResults(where),
   ]);
 
+  // Jumlah jawaban esai yang belum dinilai per attempt (tanda di tabel hasil)
+  const pendingRows = rows.length
+    ? await cbtRepository.prisma.examAnswer.groupBy({
+        by: ['attemptId'],
+        where: {
+          attemptId: { in: rows.map((attempt) => attempt.id) },
+          pointsEarned: null,
+          question: { type: 'ESSAY' },
+        },
+        _count: { _all: true },
+      })
+    : [];
+  const pendingByAttempt = new Map(pendingRows.map((row) => [row.attemptId, row._count._all]));
+
   return {
     data: rows.map((attempt) => ({
       id: attempt.id,
+      pendingEssayCount: pendingByAttempt.get(attempt.id) ?? 0,
       participantName: attempt.participant?.name || attempt.user.name,
       participantNumber: attempt.participant?.participantNumber || '-',
       examTitle: attempt.exam.title,
+      level: attempt.exam.level,
       // Nama lomba/kompetisi exam ini, supaya admin bisa membedakan exam
       // dengan judul yang sama tapi dari kompetisi berbeda.
       competitionTitle: attempt.exam.competition?.title ?? null,
@@ -600,8 +849,8 @@ export const getResults = async (query) => {
       rank: attempt.rank,
       // Kelulusan (LULUS/TIDAK_LULUS/null) dari rank vs cutoff Stage exam
       // ini — lihat passingStatus di atas.
-      passingCutoff: attempt.exam.stage?.passingCutoff ?? null,
-      status: passingStatus(attempt.rank, attempt.exam.stage?.passingCutoff),
+      passingCutoff: cutoffFor(attempt.exam.stage, attempt.exam.level),
+      status: passingStatus(attempt.rank, cutoffFor(attempt.exam.stage, attempt.exam.level)),
       finishedAt: attempt.finishedAt,
       violationCount: attempt.violations.length,
       answerCount: attempt.answers.length,
@@ -626,9 +875,14 @@ export const getResults = async (query) => {
 export const recomputeStageRanking = async (stageId) => {
   const exams = await cbtRepository.prisma.exam.findMany({
     where: { stageId },
-    select: { id: true },
+    select: { id: true, competitionId: true, level: true },
   });
   const examIds = exams.map((exam) => exam.id);
+  // Ranking dipisah per (lomba + jenjang): tahap (mis. "TKD") dipakai banyak
+  // lomba sekaligus, dan peserta SD tidak bersaing dengan peserta SMP.
+  const groupOfExam = new Map(
+    exams.map((exam) => [exam.id, `${exam.competitionId || ''}|${exam.level || ''}`]),
+  );
 
   if (examIds.length === 0) {
     const error = new Error('Stage ini belum punya exam');
@@ -636,16 +890,22 @@ export const recomputeStageRanking = async (stageId) => {
     throw error;
   }
 
+  // Skor esai yang belum dinilai masih 0 - ranking baru akurat setelah dikoreksi
+  await ensureEssaysGraded(examIds);
+
   const attempts = await cbtRepository.prisma.examAttempt.findMany({
     where: { examId: { in: examIds }, status: 'FINISHED' },
-    select: { id: true, participantId: true, userId: true, score: true },
+    select: { id: true, examId: true, participantId: true, userId: true, score: true },
   });
 
   // Kelompokkan attempt per peserta. Fallback ke userId kalau participantId
   // kosong (harusnya tidak terjadi untuk attempt hasil assignment resmi,
   // tapi dijaga supaya tidak error kalau ada data lama/anomali).
-  const totals = new Map();
+  const groups = new Map();
   for (const attempt of attempts) {
+    const group = groupOfExam.get(attempt.examId);
+    if (!groups.has(group)) groups.set(group, new Map());
+    const totals = groups.get(group);
     const key = attempt.participantId || `user:${attempt.userId}`;
     if (!totals.has(key)) totals.set(key, { total: 0, attemptIds: [] });
     const entry = totals.get(key);
@@ -653,20 +913,24 @@ export const recomputeStageRanking = async (stageId) => {
     entry.attemptIds.push(attempt.id);
   }
 
-  // Standard competition ranking (1-2-2-4): peserta dengan total sama
-  // berbagi rank yang sama, rank berikutnya lompat sesuai jumlah yang
-  // sudah dilewati.
-  const sorted = [...totals.entries()].sort((a, b) => b[1].total - a[1].total);
+  // Standard competition ranking (1-2-2-4) di dalam tiap grup: peserta
+  // dengan total sama berbagi rank yang sama, rank berikutnya lompat sesuai
+  // jumlah yang sudah dilewati.
   const updates = [];
-  let rank = 0;
-  let prevTotal = null;
-  sorted.forEach(([, entry], index) => {
-    if (entry.total !== prevTotal) {
-      rank = index + 1;
-      prevTotal = entry.total;
-    }
-    entry.attemptIds.forEach((attemptId) => updates.push({ attemptId, rank }));
-  });
+  let participantsRanked = 0;
+  for (const totals of groups.values()) {
+    const sorted = [...totals.values()].sort((a, b) => b.total - a.total);
+    participantsRanked += sorted.length;
+    let rank = 0;
+    let prevTotal = null;
+    sorted.forEach((entry, index) => {
+      if (entry.total !== prevTotal) {
+        rank = index + 1;
+        prevTotal = entry.total;
+      }
+      entry.attemptIds.forEach((attemptId) => updates.push({ attemptId, rank }));
+    });
+  }
 
   await cbtRepository.prisma.$transaction(
     updates.map(({ attemptId, rank: attemptRank }) =>
@@ -677,7 +941,12 @@ export const recomputeStageRanking = async (stageId) => {
     ),
   );
 
-  return { stageId, participantsRanked: sorted.length, attemptsUpdated: updates.length };
+  return {
+    stageId,
+    participantsRanked,
+    groups: groups.size,
+    attemptsUpdated: updates.length,
+  };
 };
 
 // Publish pengumuman hasil peserta SATU kompetisi pada satu Stage. Di-scope
@@ -716,6 +985,9 @@ export const publishStageAnnouncement = async (
     throw error;
   }
 
+  // Pengumuman menunggu semua jawaban esai selesai dikoreksi
+  await ensureEssaysGraded(exams.map((exam) => exam.id));
+
   const updateData = {};
 
   if (mode === 'auto') {
@@ -723,9 +995,23 @@ export const publishStageAnnouncement = async (
     const rows = await cbtRepository.results({
       where: { status: 'FINISHED', examId: { in: examIds } },
     });
-    rows.sort((a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity));
-    const buffer = await buildResultsPdfBuffer(rows, {
-      title: `Hasil Ujian - ${exams[0].title}`,
+    // Ranking per jenjang, jadi PDF juga dibagi per jenjang (rank 1 SD dan
+    // rank 1 SMP tidak dicampur dalam satu tabel).
+    const byLevel = new Map();
+    rows.forEach((row) => {
+      const key = row.exam.level || '';
+      if (!byLevel.has(key)) byLevel.set(key, []);
+      byLevel.get(key).push(row);
+    });
+    const sections = [...byLevel.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([level, levelRows]) => ({
+        title: `Hasil Ujian - ${exams[0].title}${level ? ` - Jenjang ${level}` : ''}`,
+        rows: levelRows.sort((a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity)),
+      }));
+    if (sections.length === 0)
+      sections.push({ title: `Hasil Ujian - ${exams[0].title}`, rows: [] });
+    const buffer = await buildResultsPdfBuffer(sections, {
       columns: PARTICIPANT_RESULTS_COLUMNS,
     });
     updateData.announcementPoster = await uploadPoster({
@@ -777,7 +1063,9 @@ export const getEssayAnswers = async (attemptId) => {
       exam: {
         include: {
           questions: {
-            where: { type: 'ESSAY' },
+            // Esai (wajib dinilai) + isian singkat (sudah dinilai otomatis,
+            // bisa dikoreksi kalau ada jawaban benar di luar kunci)
+            where: { type: { in: ['ESSAY', 'SHORT_ANSWER'] } },
             orderBy: { position: 'asc' },
             include: { options: { orderBy: { position: 'asc' } } },
           },
@@ -805,7 +1093,12 @@ export const getEssayAnswers = async (attemptId) => {
         answerId: answer?.id ?? null,
         questionId: question.id,
         text: question.text,
+        type: question.type,
         points: question.points,
+        // Semua jawaban yang diterima (isian singkat); esai tidak punya kunci
+        answerKeys: question.options
+          .filter((option) => option.isCorrect)
+          .map((option) => option.text),
         answerKey: question.options.find((option) => option.isCorrect)?.text ?? null,
         submittedAnswer: typeof answer?.answer === 'string' ? answer.answer : '',
         isCorrect: answer?.isCorrect ?? null,
@@ -828,8 +1121,10 @@ export const gradeEssayAnswer = async (answerId, { pointsEarned, isCorrect }) =>
       error.status = 404;
       throw error;
     }
-    if (answer.question.type !== 'ESSAY') {
-      const error = new Error('Hanya jawaban esai yang bisa dikoreksi manual di sini');
+    if (!['ESSAY', 'SHORT_ANSWER'].includes(answer.question.type)) {
+      const error = new Error(
+        'Hanya jawaban esai/isian singkat yang bisa dikoreksi manual di sini',
+      );
       error.status = 400;
       throw error;
     }
@@ -873,6 +1168,7 @@ export const exportResultsCsv = async (query) => {
     'Nomor Peserta',
     'Nama Peserta',
     'Ujian',
+    'Jenjang',
     'Jumlah Jawaban',
     'Pelanggaran',
     'Selesai Pada',
@@ -885,6 +1181,7 @@ export const exportResultsCsv = async (query) => {
       row.participantNumber,
       row.participantName,
       row.examTitle,
+      levelLabel(row.level),
       row.answerCount,
       row.violationCount,
       row.finishedAt ? new Date(row.finishedAt).toLocaleString('id-ID') : '',
@@ -919,6 +1216,7 @@ export const exportResultsExcel = async (query, res) => {
     { header: 'Nama Peserta', key: 'participantName', width: 25 },
     { header: 'Sekolah/Instansi', key: 'school', width: 28 },
     { header: 'Ujian', key: 'examTitle', width: 30 },
+    { header: 'Jenjang', key: 'level', width: 14 },
     { header: 'Lomba', key: 'competitionTitle', width: 30 },
     { header: 'Jumlah Jawaban', key: 'answerCount', width: 18 },
     { header: 'Selesai Pada', key: 'finishedAt', width: 22 },
@@ -939,12 +1237,15 @@ export const exportResultsExcel = async (query, res) => {
       // sendiri), jadi selalu ambil dari row.user, bukan row.participant.
       school: row.user.school || '-',
       examTitle: row.exam.title,
+      level: levelLabel(row.exam.level),
       competitionTitle: row.exam.competition?.title || '-',
       answerCount: row.answers.length,
       finishedAt: row.finishedAt ? new Date(row.finishedAt).toLocaleString('id-ID') : '',
       score: row.score ?? '',
       rank: row.rank ?? '',
-      status: passingStatusLabel(passingStatus(row.rank, row.exam.stage?.passingCutoff)),
+      status: passingStatusLabel(
+        passingStatus(row.rank, cutoffFor(row.exam.stage, row.exam.level)),
+      ),
     });
   });
 
@@ -991,9 +1292,10 @@ export const exportResultsExcel = async (query, res) => {
 const FULL_RESULTS_COLUMNS = [
   { key: 'participantNumber', label: 'Nomor Peserta', width: 85 },
   { key: 'participantName', label: 'Nama Peserta', width: 100 },
-  { key: 'school', label: 'Sekolah/Instansi', width: 100 },
+  { key: 'school', label: 'Sekolah/Instansi', width: 95 },
   { key: 'examTitle', label: 'Ujian', width: 85 },
-  { key: 'competitionTitle', label: 'Lomba', width: 110 },
+  { key: 'level', label: 'Jenjang', width: 45 },
+  { key: 'competitionTitle', label: 'Lomba', width: 85 },
   { key: 'answerCount', label: 'Jml Jawaban', width: 45 },
   { key: 'finishedAt', label: 'Selesai Pada', width: 85 },
   { key: 'score', label: 'Nilai', width: 40 },
@@ -1080,12 +1382,15 @@ const drawResultsPdfContent = (
       // sendiri), jadi selalu ambil dari row.user, bukan row.participant.
       school: row.user.school || '-',
       examTitle: row.exam.title,
+      level: levelLabel(row.exam.level),
       competitionTitle: row.exam.competition?.title || '-',
       answerCount: String(row.answers.length),
       finishedAt: row.finishedAt ? new Date(row.finishedAt).toLocaleString('id-ID') : '-',
       score: row.score ?? '-',
       rank: row.rank ? `#${row.rank}` : '-',
-      status: passingStatusLabel(passingStatus(row.rank, row.exam.stage?.passingCutoff)) || '-',
+      status:
+        passingStatusLabel(passingStatus(row.rank, cutoffFor(row.exam.stage, row.exam.level))) ||
+        '-',
     };
     const rowHeight = measureRowHeight(values, 'Helvetica');
 
@@ -1143,14 +1448,18 @@ export const exportResultsPdf = async (query, res) => {
 // memori (bukan di-stream ke response) — dipakai publishStageAnnouncement
 // mode 'auto' supaya PDF-nya bisa langsung diupload sebagai poster
 // pengumuman, bukan didownload oleh browser admin.
-const buildResultsPdfBuffer = (rows, options) =>
+// `sections` = [{ title, rows }] - satu bagian (halaman baru) per jenjang.
+const buildResultsPdfBuffer = (sections, { columns }) =>
   new Promise((resolve, reject) => {
     const doc = new PDFDocument({ size: 'A4', layout: 'landscape', margin: 40 });
     const chunks = [];
     doc.on('data', (chunk) => chunks.push(chunk));
     doc.on('end', () => resolve(Buffer.concat(chunks)));
     doc.on('error', reject);
-    drawResultsPdfContent(doc, rows, options);
+    sections.forEach((section, index) => {
+      if (index > 0) doc.addPage();
+      drawResultsPdfContent(doc, section.rows, { title: section.title, columns });
+    });
     doc.end();
   });
 

@@ -32,6 +32,15 @@ export const reject = async (req, res) => {
   }
 };
 
+export const updateLevel = async (req, res) => {
+  try {
+    const data = await service.updateRegistrationLevel(req.params.id, req.body.level);
+    res.json(data);
+  } catch (err) {
+    res.status(400).json({ message: err.message });
+  }
+};
+
 export const updateStatus = async (req, res) => {
   try {
     const { id } = req.params;
