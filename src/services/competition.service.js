@@ -1,4 +1,4 @@
-import { mapStatus } from '../helper/normalize.js';
+import { mapRegistrationStatus } from '../helper/normalize.js';
 import prisma from '../lib/prisma.js';
 
 const getExamStatus = (exam, attempt) => {
@@ -200,13 +200,63 @@ export const getCompetitionById = async (id, userId) => {
     submitted: userId ? competition.registrations.length > 0 : false,
     registrationStatus:
       userId && competition.registrations[0]
-        ? mapStatus(competition.registrations[0].paymentProof)
+        ? mapRegistrationStatus(competition.registrations[0])
         : null,
     creationFile:
       userId && competition.registrations[0] ? competition.registrations[0].creationFile : null,
     examSchedule,
   };
 };
+
+// Body create/update lomba datang dari FormData, jadi semua nilai berupa
+// string. Kalau diskon tidak aktif, field lain dikosongkan supaya tidak ada
+// sisa setting lama yang ikut terhitung.
+const parseDiscount = (body) => {
+  const enabled = body.discountEnabled === true || body.discountEnabled === 'true';
+  if (!enabled) {
+    return {
+      discountEnabled: false,
+      discountMinStudents: null,
+      discountType: null,
+      discountValue: null,
+    };
+  }
+
+  const minStudents = Number(body.discountMinStudents);
+  const value = Number(body.discountValue);
+  const type = body.discountType;
+
+  if (!['PERCENT', 'NOMINAL'].includes(type)) throw new Error('Jenis diskon tidak valid');
+  if (!Number.isInteger(minStudents) || minStudents < 2) {
+    throw new Error('Minimal siswa untuk diskon harus angka >= 2');
+  }
+  if (!Number.isInteger(value) || value <= 0) throw new Error('Nilai diskon harus angka > 0');
+  if (type === 'PERCENT' && value > 100) throw new Error('Diskon persen maksimal 100');
+  if (type === 'NOMINAL' && value > Number(body.price)) {
+    throw new Error('Diskon nominal tidak boleh melebihi harga pendaftaran');
+  }
+
+  return {
+    discountEnabled: true,
+    discountMinStudents: minStudents,
+    discountType: type,
+    discountValue: value,
+  };
+};
+
+// Pengaman di sisi server: timeline dengan nama/tanggal kosong ditolak dengan
+// pesan yang jelas (sebelumnya jadi error Prisma "Invalid time value").
+const toTimelineData = (timeline = []) =>
+  timeline.map((t) => {
+    const startDate = new Date(t.startDate);
+    const endDate = new Date(t.endDate);
+    if (!t.title?.trim() || Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime())) {
+      throw new Error(
+        `Timeline "${t.title?.trim() || '(tanpa nama)'}" belum lengkap: isi nama tahap dan periode tanggalnya`,
+      );
+    }
+    return { title: t.title.trim(), startDate, endDate };
+  });
 
 export const createCompetition = async (data) => {
   const { requirements, timeline, poster, ...competition } = data;
@@ -227,17 +277,14 @@ export const createCompetition = async (data) => {
       bankHolder: competition.bankHolder || null,
       qris: competition.qris || null,
       whatsapp: competition.whatsapp || null,
+      ...parseDiscount(competition),
 
       requirements: {
         create: requirements.map((text) => ({ text })),
       },
 
       timelines: {
-        create: timeline.map((t) => ({
-          title: t.title,
-          startDate: new Date(t.startDate),
-          endDate: new Date(t.endDate),
-        })),
+        create: toTimelineData(timeline),
       },
     },
     include: {
@@ -257,7 +304,8 @@ export const updateCompetition = async (id, body) => {
       data: {
         title: body.title,
         description: body.description,
-        poster: body.poster,
+        // "" dari frontend = poster dihapus; undefined = tidak diubah
+        poster: body.poster === '' ? null : body.poster,
         level: body.level,
         category: body.category,
 
@@ -269,17 +317,14 @@ export const updateCompetition = async (id, body) => {
         bankHolder: body.bankHolder || null,
         qris: body.qris || null,
         whatsapp: body.whatsapp || null,
+        ...parseDiscount(body),
 
         requirements: {
           create: body.requirements.map((text) => ({ text })),
         },
 
         timelines: {
-          create: body.timeline.map((t) => ({
-            title: t.title,
-            startDate: new Date(t.startDate),
-            endDate: new Date(t.endDate),
-          })),
+          create: toTimelineData(body.timeline),
         },
       },
       include: { requirements: true, timelines: true },
@@ -336,7 +381,8 @@ export const getCompetitionParticipants = async (competitionId, query = {}) => {
     id: r.id,
     name: r.user.name,
     school: r.user.school,
-    status: mapStatus(r.paymentProof),
+    level: r.level,
+    status: mapRegistrationStatus(r),
   }));
 
   return {

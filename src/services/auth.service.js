@@ -1,27 +1,44 @@
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import prisma from '../lib/prisma.js';
+import {
+  loginSchema,
+  parseOrThrow,
+  registerUserSchema,
+} from '../validations/registration.validation.js';
 
 const JWT_SECRET = process.env.JWT_SECRET;
 
 // REGISTER
-export const registerUser = async ({ name, email, password, birthDate, school }) => {
-  const exist = await prisma.user.findUnique({ where: { email } });
-  if (exist) throw new Error('Email already registered');
+export const registerUser = async (body) => {
+  const { name, username, email, password, birthDate, school } = parseOrThrow(
+    registerUserSchema,
+    body,
+  );
+
+  const existUsername = await prisma.user.findUnique({ where: { username } });
+  if (existUsername) throw new Error('Username sudah dipakai');
+
+  if (email) {
+    const existEmail = await prisma.user.findUnique({ where: { email } });
+    if (existEmail) throw new Error('Email already registered');
+  }
 
   const hashed = await bcrypt.hash(password, 10);
 
   const user = await prisma.user.create({
     data: {
       name,
+      username,
       email,
       password: hashed,
-      birthDate: birthDate ? new Date(birthDate) : null,
+      birthDate: birthDate ?? null,
       school,
     },
     select: {
       id: true,
       name: true,
+      username: true,
       email: true,
       role: true,
       birthDate: true,
@@ -33,9 +50,17 @@ export const registerUser = async ({ name, email, password, birthDate, school })
 };
 
 // LOGIN
-export const loginUser = async ({ email, password }) => {
-  const user = await prisma.user.findUnique({
-    where: { email },
+export const loginUser = async (body) => {
+  // Field `username` bisa berisi username atau email (akun lama). Body lama
+  // yang masih mengirim `email` tetap diterima.
+  const { username: identifier, password } = parseOrThrow(loginSchema, {
+    username: body?.username ?? body?.email,
+    password: body?.password,
+  });
+  const normalized = identifier.trim().toLowerCase();
+
+  const user = await prisma.user.findFirst({
+    where: { OR: [{ username: normalized }, { email: normalized }] },
   });
 
   if (!user) throw new Error('Invalid credentials');
@@ -50,7 +75,9 @@ export const loginUser = async ({ email, password }) => {
     select: {
       id: true,
       name: true,
+      username: true,
       email: true,
+      school: true,
       role: true,
     },
   });
@@ -64,7 +91,9 @@ export const getUserProfile = async (id) => {
     select: {
       id: true,
       name: true,
+      username: true,
       email: true,
+      school: true,
       role: true,
     },
   });

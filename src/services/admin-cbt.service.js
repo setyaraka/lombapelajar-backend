@@ -329,6 +329,9 @@ export const createParticipant = async (body) => {
       where: { email: payload.email },
       create: {
         name: payload.name,
+        // Peserta yang dibuat admin CBT login dengan nomor pesertanya
+        // (username & password awal = nomor peserta).
+        username: payload.participantNumber.toLowerCase(),
         email: payload.email,
         password: hashed,
         role: 'PESERTA',

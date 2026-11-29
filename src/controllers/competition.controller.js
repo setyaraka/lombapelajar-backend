@@ -47,7 +47,7 @@ export const create = async (req, res) => {
     res.json(data);
   } catch (err) {
     console.error(err);
-    res.status(500).json({ message: 'Failed create competition' });
+    res.status(500).json({ message: err.message || 'Failed create competition' });
   }
 };
 

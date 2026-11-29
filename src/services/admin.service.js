@@ -1,4 +1,5 @@
-import { mapStatus } from '../helper/normalize.js';
+import { ensureParticipant } from '../helper/account.js';
+import { mapRegistrationStatus, toRegistrationStatus } from '../helper/normalize.js';
 import prisma from '../lib/prisma.js';
 
 export const getAllRegistrations = async (query) => {
@@ -10,16 +11,13 @@ export const getAllRegistrations = async (query) => {
         ? {
             OR: [
               { user: { name: { contains: search, mode: 'insensitive' } } },
+              { user: { username: { contains: search, mode: 'insensitive' } } },
               { user: { school: { contains: search, mode: 'insensitive' } } },
               { competition: { title: { contains: search, mode: 'insensitive' } } },
             ],
           }
         : {},
-      status
-        ? status === 'pending'
-          ? { paymentProof: null }
-          : { paymentProof: { status: status.toUpperCase() } }
-        : {},
+      toRegistrationStatus(status) ? { status: toRegistrationStatus(status) } : {},
     ],
   };
 
@@ -30,6 +28,7 @@ export const getAllRegistrations = async (query) => {
         user: true,
         competition: true,
         paymentProof: true,
+        collectiveStudent: { include: { group: { include: { user: true } } } },
       },
       orderBy: { createdAt: 'desc' },
       skip: (page - 1) * perPage,
@@ -39,27 +38,31 @@ export const getAllRegistrations = async (query) => {
   ]);
 
   const [pending, approved, rejected] = await Promise.all([
-    prisma.registration.count({
-      where: { paymentProof: null },
-    }),
-    prisma.registration.count({
-      where: { paymentProof: { status: 'VERIFIED' } },
-    }),
-    prisma.registration.count({
-      where: { paymentProof: { status: 'REJECTED' } },
-    }),
+    prisma.registration.count({ where: { status: 'PENDING' } }),
+    prisma.registration.count({ where: { status: 'APPROVED' } }),
+    prisma.registration.count({ where: { status: 'REJECTED' } }),
   ]);
 
-  const participants = data.map((r) => ({
-    id: r.id,
-    name: r.user.name,
-    school: r.user.school,
-    competition: r.competition.title,
-    proofUrl: r.paymentProof?.fileKey ?? null,
-    uploadedAt: r.paymentProof?.uploadedAt ?? null,
-    creationFile: r.creationFile ?? null,
-    status: mapStatus(r.paymentProof),
-  }));
+  const participants = data.map((r) => {
+    const group = r.collectiveStudent?.group ?? null;
+    return {
+      id: r.id,
+      name: r.user.name,
+      username: r.user.username,
+      school: r.user.school,
+      level: r.level,
+      mentorName: r.mentorName,
+      competition: r.competition.title,
+      proofUrl: r.paymentProof?.fileKey ?? null,
+      uploadedAt: r.paymentProof?.uploadedAt ?? null,
+      creationFile: r.creationFile ?? null,
+      status: mapRegistrationStatus(r),
+      // Kolektif: pembayaran dikelola per rombongan, bukan per siswa
+      registrationType: group ? 'collective' : 'individual',
+      collectiveGroupId: group?.id ?? null,
+      registrantName: group?.user.name ?? null,
+    };
+  });
 
   return {
     data: participants,
@@ -80,9 +83,19 @@ export const getRegistrationDetail = async (id) => {
   return prisma.registration.findUnique({
     where: { id },
     include: {
-      user: true,
+      user: {
+        select: {
+          id: true,
+          name: true,
+          username: true,
+          email: true,
+          school: true,
+          birthDate: true,
+        },
+      },
       competition: true,
       paymentProof: true,
+      collectiveStudent: { include: { group: true } },
     },
   });
 };
@@ -117,27 +130,7 @@ export const updateRegistrationStatus = async ({ id, status }) => {
     });
 
     if (registrationStatus === 'APPROVED' && registration) {
-      const exist = await tx.participant.findUnique({
-        where: { email: registration.user.email },
-      });
-      if (!exist) {
-        const now = new Date();
-        const year = now.getFullYear();
-        const month = String(now.getMonth() + 1).padStart(2, '0');
-        const day = String(now.getDate()).padStart(2, '0');
-        const rand = Math.floor(1000 + Math.random() * 9000);
-        const participantNumber = `MTS-${year}${month}${day}-${rand}`;
-
-        await tx.participant.create({
-          data: {
-            userId: registration.userId,
-            name: registration.user.name,
-            email: registration.user.email,
-            participantNumber,
-            isActive: true,
-          },
-        });
-      }
+      await ensureParticipant(tx, registration.user);
     }
   });
 

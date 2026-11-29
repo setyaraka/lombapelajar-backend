@@ -13,5 +13,6 @@ router.post(
 );
 router.post('/:competitionId', authMiddleware, ctrl.registerCompetition);
 router.get('/me', authMiddleware, ctrl.myList);
+router.patch('/:registrationId/proof', authMiddleware, ctrl.reuploadProof);
 
 export default router;

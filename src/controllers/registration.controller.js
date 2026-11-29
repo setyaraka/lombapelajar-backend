@@ -4,15 +4,25 @@ import { uploadCreationFile } from '../services/upload.service.js';
 
 export const registerCompetition = async (req, res) => {
   try {
-    const { leader_name, members, parent_name, fileKey } = req.body;
+    const data = await service.createRegistrationWithProof(
+      req.user.id,
+      req.params.competitionId,
+      req.body,
+    );
 
-    const data = await service.createRegistrationWithProof(req.user.id, req.params.competitionId, {
-      leader_name,
-      members,
-      parent_name,
-      fileKey,
-    });
+    res.json(data);
+  } catch (err) {
+    res.status(400).json({ message: err.message });
+  }
+};
 
+export const reuploadProof = async (req, res) => {
+  try {
+    const data = await service.reuploadPaymentProof(
+      req.user.id,
+      req.params.registrationId,
+      req.body,
+    );
     res.json(data);
   } catch (err) {
     res.status(400).json({ message: err.message });

@@ -26,10 +26,20 @@ model Competition {
   whatsapp     String?
   announcementPoster String?
   announcementLink   String?
+  // Diskon rombongan (pendaftaran kolektif), diatur admin per lomba.
+  // Berlaku kalau discountEnabled = true dan jumlah siswa dalam satu
+  // pendaftaran kolektif >= discountMinStudents. Siswa susulan tidak dapat
+  // diskon (lihat CollectivePayment.isAddition).
+  discountEnabled     Boolean       @default(false)
+  discountMinStudents Int?
+  discountType        DiscountType?
+  // PERCENT: 1-100 (%), NOMINAL: potongan rupiah per siswa
+  discountValue       Int?
   requirements CompetitionRequirement[]
   timelines     CompetitionTimeline[]
   registrations Registration[]
   exams         Exam[]
+  collectiveGroups CollectiveGroup[]
 }
 
 model PaymentProof {
@@ -46,9 +56,10 @@ model Registration {
   userId        String
   competitionId String
 
-  leaderName    String
-  members       String[]
-  parentName    String
+  // Jenjang peserta (salah satu dari Competition.level, mis. "SD")
+  level         String?
+  // Nama guru pembimbing
+  mentorName    String?
 
   status        RegistrationStatus @default(PENDING)
   createdAt     DateTime           @default(now())
@@ -59,12 +70,17 @@ model Registration {
 
   competition   Competition        @relation(fields: [competitionId], references: [id])
   user          User               @relation(fields: [userId], references: [id])
+  // Terisi kalau registrasi ini dibuat dari pendaftaran kolektif
+  collectiveStudent CollectiveStudent?
 }
 
 model User {
   id            String         @id @default(uuid())
   name          String
-  email         String         @unique
+  // Dipakai untuk login. Disimpan lowercase.
+  username      String         @unique
+  // Opsional: akun siswa dari pendaftaran kolektif tidak wajib punya email
+  email         String?        @unique
   password      String
   role          Role           @default(PESERTA)
   createdAt     DateTime       @default(now())
@@ -74,6 +90,8 @@ model User {
   examAttempts  ExamAttempt[]
   activityLogs  ExamActivityLog[]
   participantProfile Participant?
+  collectiveGroups   CollectiveGroup[]
+  collectiveStudent  CollectiveStudent?
 }
 
 model Exam {
@@ -127,7 +145,7 @@ model Participant {
   userId            String?       @unique
   stageId           String?
   name              String
-  email             String        @unique
+  email             String?       @unique
   participantNumber String        @unique
   isActive          Boolean       @default(true)
   createdAt         DateTime      @default(now())
@@ -271,6 +289,83 @@ model CompetitionTimeline {
   endDate       DateTime
   startDate     DateTime
   competition   Competition @relation(fields: [competitionId], references: [id], onDelete: Cascade)
+}
+
+// Pendaftaran kolektif: satu pendaftar (guru/perwakilan) mendaftarkan
+// banyak siswa dari satu sekolah dengan satu jenjang. Akun siswa dibuat
+// otomatis saat pembayarannya di-ACC admin.
+model CollectiveGroup {
+  id            String   @id @default(uuid())
+  competitionId String
+  // Pendaftar
+  userId        String
+  level         String
+  school        String
+  mentorName    String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  competition Competition         @relation(fields: [competitionId], references: [id], onDelete: Cascade)
+  user        User                @relation(fields: [userId], references: [id])
+  students    CollectiveStudent[]
+  payments    CollectivePayment[]
+
+  @@index([competitionId])
+  @@index([userId])
+}
+
+// Satu pembayaran = satu bukti transfer untuk sekumpulan siswa. Pembayaran
+// pertama dibuat bersama rombongan; siswa susulan membuat pembayaran baru
+// (isAddition = true, tanpa diskon). Nominal disimpan sebagai snapshot
+// supaya tidak berubah kalau admin mengubah harga/diskon lomba belakangan.
+model CollectivePayment {
+  id                 String        @id @default(uuid())
+  groupId            String
+  isAddition         Boolean       @default(false)
+  studentCount       Int
+  unitPrice          Int
+  discountPerStudent Int           @default(0)
+  totalAmount        Int
+  fileKey            String
+  status             PaymentStatus @default(PENDING)
+  uploadedAt         DateTime      @default(now())
+  reviewedAt         DateTime?
+  createdAt          DateTime      @default(now())
+
+  group    CollectiveGroup     @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  students CollectiveStudent[]
+
+  @@index([groupId, status])
+}
+
+model CollectiveStudent {
+  id              String   @id @default(uuid())
+  groupId         String
+  paymentId       String
+  name            String
+  birthDate       DateTime
+  // Diisi saat pembayaran di-ACC
+  username        String?  @unique
+  // Password awal (plain) supaya pendaftar bisa membagikan ke siswa.
+  // Yang dipakai untuk login tetap hash di User.password.
+  initialPassword String?
+  userId          String?  @unique
+  registrationId  String?  @unique
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  group        CollectiveGroup   @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  payment      CollectivePayment @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  user         User?             @relation(fields: [userId], references: [id], onDelete: SetNull)
+  registration Registration?     @relation(fields: [registrationId], references: [id], onDelete: SetNull)
+
+  @@index([groupId])
+  @@index([paymentId])
+}
+
+enum DiscountType {
+  PERCENT
+  NOMINAL
 }
 
 enum PaymentStatus {
