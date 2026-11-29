@@ -1,4 +1,5 @@
 import prisma from '../lib/prisma.js';
+import { getLevelTerms } from '../helper/level-terms.js';
 import { isRegistrationOpen } from '../helper/pricing.js';
 import {
   individualRegistrationSchema,
@@ -48,6 +49,20 @@ export const createRegistrationWithProof = async (userId, competitionId, body) =
     });
     if (exist) throw new Error('You already registered');
 
+    // Sudah ikut sebagai peserta lewat rombongan kolektif (menunggu ACC)
+    const viaCollective = await tx.collectiveStudent.findFirst({
+      where: { userId, group: { competitionId } },
+    });
+    if (viaCollective) throw new Error('Kamu sudah terdaftar lewat pendaftaran kolektif');
+
+    // Akun tanpa nama sekolah (mis. akun admin): ambil dari form lalu simpan
+    // ke akun, supaya pendaftaran berikutnya tidak perlu mengisi lagi.
+    const user = await tx.user.findUnique({ where: { id: userId } });
+    if (!user?.school) {
+      if (!data.school) throw new Error(`Nama ${getLevelTerms(data.level).school} wajib diisi`);
+      await tx.user.update({ where: { id: userId }, data: { school: data.school } });
+    }
+
     const registration = await tx.registration.create({
       data: {
         userId,
@@ -91,7 +106,7 @@ export const reuploadPaymentProof = async (userId, registrationId, body) => {
   return prisma.$transaction(async (tx) => {
     await tx.paymentProof.update({
       where: { registrationId },
-      data: { fileKey, status: 'PENDING', uploadedAt: new Date() },
+      data: { fileKey, status: 'PENDING', rejectionReason: null, uploadedAt: new Date() },
     });
     return tx.registration.update({
       where: { id: registrationId },

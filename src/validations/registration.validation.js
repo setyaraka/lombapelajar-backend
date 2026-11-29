@@ -40,6 +40,8 @@ export const loginSchema = z.object({
 export const individualRegistrationSchema = z.object({
   level: nonEmptyString,
   mentorName: optionalString,
+  // Dipakai hanya kalau akun belum punya nama sekolah; disimpan ke akun
+  school: optionalString,
   fileKey: nonEmptyString,
 });
 
@@ -55,20 +57,33 @@ const studentSchema = z.object({
 export const collectiveRegistrationSchema = z.object({
   level: nonEmptyString,
   mentorName: optionalString,
-  students: z.array(studentSchema).min(1, 'Minimal 1 siswa'),
+  // Dipakai hanya kalau akun pendaftar belum punya nama sekolah; disimpan ke akun
+  school: optionalString,
+  // Pendaftar ikut sebagai peserta (memakai akunnya sendiri, ikut ditagih)
+  includeSelf: z.boolean().optional().default(false),
+  // Wajib kalau includeSelf dan akun pendaftar belum punya tanggal lahir
+  selfBirthDate: z.coerce.date().optional(),
+  students: z.array(studentSchema).min(1, 'Minimal 1 peserta'),
   fileKey: nonEmptyString,
 });
 
 export const collectiveAdditionSchema = z.object({
-  students: z.array(studentSchema).min(1, 'Minimal 1 siswa'),
+  students: z.array(studentSchema).min(1, 'Minimal 1 peserta'),
   fileKey: nonEmptyString,
 });
 
 export const updateStudentSchema = studentSchema.partial();
 
-export const paymentStatusSchema = z.object({
-  status: z.enum(['VERIFIED', 'REJECTED']),
-});
+export const paymentStatusSchema = z
+  .object({
+    status: z.enum(['VERIFIED', 'REJECTED']),
+    // Wajib saat menolak, supaya pendaftar tahu apa yang harus diperbaiki
+    rejectionReason: z.string().trim().max(300, 'Alasan maksimal 300 karakter').optional(),
+  })
+  .refine((d) => d.status !== 'REJECTED' || Boolean(d.rejectionReason), {
+    message: 'Alasan penolakan wajib diisi',
+    path: ['rejectionReason'],
+  });
 
 // Sama seperti schema.parse, tapi error-nya diubah jadi Error biasa dengan
 // pesan pertama dari zod, supaya controller bisa langsung mengirim

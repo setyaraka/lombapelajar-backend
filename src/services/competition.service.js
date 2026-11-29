@@ -65,11 +65,13 @@ export const getAllCompetitions = async (query, userId) => {
       search ? { title: { contains: search, mode: 'insensitive' } } : {},
       level ? { level: { has: level } } : {},
       category ? { category: { equals: category, mode: 'insensitive' } } : {},
+      // "Lomba yang saya ikuti": pendaftaran individu ATAU kolektif milik user
       joined
         ? {
-            registrations: {
-              some: { userId },
-            },
+            OR: [
+              { registrations: { some: { userId } } },
+              { collectiveGroups: { some: { userId } } },
+            ],
           }
         : {},
     ],
@@ -204,6 +206,11 @@ export const getCompetitionById = async (id, userId) => {
         : null,
     creationFile:
       userId && competition.registrations[0] ? competition.registrations[0].creationFile : null,
+    // Alasan penolakan bukti bayar individu (ditampilkan ke peserta)
+    rejectionReason:
+      userId && competition.registrations[0]
+        ? (competition.registrations[0].paymentProof?.rejectionReason ?? null)
+        : null,
     examSchedule,
   };
 };
@@ -228,7 +235,7 @@ const parseDiscount = (body) => {
 
   if (!['PERCENT', 'NOMINAL'].includes(type)) throw new Error('Jenis diskon tidak valid');
   if (!Number.isInteger(minStudents) || minStudents < 2) {
-    throw new Error('Minimal siswa untuk diskon harus angka >= 2');
+    throw new Error('Minimal peserta untuk diskon harus angka >= 2');
   }
   if (!Number.isInteger(value) || value <= 0) throw new Error('Nilai diskon harus angka > 0');
   if (type === 'PERCENT' && value > 100) throw new Error('Diskon persen maksimal 100');
@@ -258,6 +265,16 @@ const toTimelineData = (timeline = []) =>
     return { title: t.title.trim(), startDate, endDate };
   });
 
+// Form lomba mengirim deadline berupa tanggal saja ("YYYY-MM-DD"). new Date()
+// membaca tanggal tanpa jam sebagai 00:00 UTC (= 07:00 WIB), sehingga lomba
+// sudah tertutup sejak pagi di hari deadline. Deadline dianggap berlaku sampai
+// akhir hari tersebut (23:59:59 WIB).
+const toDeadline = (value) => {
+  const text = String(value ?? '');
+  if (/^\d{4}-\d{2}-\d{2}$/.test(text)) return new Date(`${text}T23:59:59.999+07:00`);
+  return new Date(text);
+};
+
 export const createCompetition = async (data) => {
   const { requirements, timeline, poster, ...competition } = data;
 
@@ -269,7 +286,7 @@ export const createCompetition = async (data) => {
       level: competition.level,
       category: competition.category,
 
-      deadline: new Date(competition.deadline),
+      deadline: toDeadline(competition.deadline),
       price: Number(competition.price),
 
       bankName: competition.bankName || null,
@@ -309,7 +326,7 @@ export const updateCompetition = async (id, body) => {
         level: body.level,
         category: body.category,
 
-        deadline: new Date(body.deadline),
+        deadline: toDeadline(body.deadline),
         price: Number(body.price),
 
         bankName: body.bankName || null,

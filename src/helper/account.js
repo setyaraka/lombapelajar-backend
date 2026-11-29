@@ -38,6 +38,15 @@ export const generateUniqueUsername = async (tx, name, taken = new Set()) => {
   throw new Error('Gagal membuat username unik, coba lagi');
 };
 
+// Pelanggaran unique constraint Prisma (P2002) pada kolom tertentu, mis.
+// dua proses membuat username yang sama di saat bersamaan.
+export const isUniqueViolation = (err, field) => {
+  if (err?.code !== 'P2002') return false;
+  const target = err.meta?.target;
+  const fields = Array.isArray(target) ? target : [String(target ?? '')];
+  return fields.some((f) => String(f).includes(field));
+};
+
 const generateParticipantNumber = () => {
   const now = new Date();
   const year = now.getFullYear();

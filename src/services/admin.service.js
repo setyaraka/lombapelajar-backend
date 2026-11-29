@@ -28,7 +28,7 @@ export const getAllRegistrations = async (query) => {
         user: true,
         competition: true,
         paymentProof: true,
-        collectiveStudent: { include: { group: { include: { user: true } } } },
+        collectiveStudent: { include: { payment: true, group: { include: { user: true } } } },
       },
       orderBy: { createdAt: 'desc' },
       skip: (page - 1) * perPage,
@@ -45,6 +45,8 @@ export const getAllRegistrations = async (query) => {
 
   const participants = data.map((r) => {
     const group = r.collectiveStudent?.group ?? null;
+    // Kolektif: bukti diambil dari pembayaran rombongan yang mencakup siswa ini
+    const payment = r.collectiveStudent?.payment ?? null;
     return {
       id: r.id,
       name: r.user.name,
@@ -53,13 +55,30 @@ export const getAllRegistrations = async (query) => {
       level: r.level,
       mentorName: r.mentorName,
       competition: r.competition.title,
-      proofUrl: r.paymentProof?.fileKey ?? null,
-      uploadedAt: r.paymentProof?.uploadedAt ?? null,
+      proofUrl: payment?.fileKey ?? r.paymentProof?.fileKey ?? null,
+      uploadedAt: payment?.uploadedAt ?? r.paymentProof?.uploadedAt ?? null,
       creationFile: r.creationFile ?? null,
       status: mapRegistrationStatus(r),
       // Kolektif: pembayaran dikelola per rombongan, bukan per siswa
       registrationType: group ? 'collective' : 'individual',
       collectiveGroupId: group?.id ?? null,
+      collectivePaymentId: payment?.id ?? null,
+      // Nominal yang seharusnya dibayar, untuk dicocokkan admin dengan bukti.
+      // Kolektif memakai snapshot harga di pembayaran rombongan; individu
+      // memakai biaya lomba (tanpa diskon).
+      amount: payment
+        ? {
+            total: payment.totalAmount,
+            count: payment.studentCount,
+            unitPrice: payment.unitPrice,
+            discountPerStudent: payment.discountPerStudent,
+          }
+        : {
+            total: r.competition.price,
+            count: 1,
+            unitPrice: r.competition.price,
+            discountPerStudent: 0,
+          },
       registrantName: group?.user.name ?? null,
     };
   });
@@ -100,7 +119,7 @@ export const getRegistrationDetail = async (id) => {
   });
 };
 
-export const updateRegistrationStatus = async ({ id, status }) => {
+export const updateRegistrationStatus = async ({ id, status, rejectionReason }) => {
   const proof = await prisma.paymentProof.findUnique({
     where: { registrationId: id },
   });
@@ -122,7 +141,7 @@ export const updateRegistrationStatus = async ({ id, status }) => {
   await prisma.$transaction(async (tx) => {
     await tx.paymentProof.update({
       where: { id: proof.id },
-      data: { status },
+      data: { status, rejectionReason: status === 'REJECTED' ? rejectionReason : null },
     });
     await tx.registration.update({
       where: { id: proof.registrationId },

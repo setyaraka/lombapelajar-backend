@@ -1,6 +1,7 @@
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import prisma from '../lib/prisma.js';
+import { isUniqueViolation } from '../helper/account.js';
 import {
   loginSchema,
   parseOrThrow,
@@ -21,30 +22,39 @@ export const registerUser = async (body) => {
 
   if (email) {
     const existEmail = await prisma.user.findUnique({ where: { email } });
-    if (existEmail) throw new Error('Email already registered');
+    if (existEmail) throw new Error('Email sudah dipakai akun lain');
   }
 
   const hashed = await bcrypt.hash(password, 10);
 
-  const user = await prisma.user.create({
-    data: {
-      name,
-      username,
-      email,
-      password: hashed,
-      birthDate: birthDate ?? null,
-      school,
-    },
-    select: {
-      id: true,
-      name: true,
-      username: true,
-      email: true,
-      role: true,
-      birthDate: true,
-      school: true,
-    },
-  });
+  // Pengecekan di atas bisa sama-sama lolos kalau dua orang mendaftar dengan
+  // username yang sama di saat bersamaan; database (unique) menolak yang
+  // kedua, dan pesannya diubah jadi pesan yang sama.
+  const user = await prisma.user
+    .create({
+      data: {
+        name,
+        username,
+        email,
+        password: hashed,
+        birthDate: birthDate ?? null,
+        school,
+      },
+      select: {
+        id: true,
+        name: true,
+        username: true,
+        email: true,
+        role: true,
+        birthDate: true,
+        school: true,
+      },
+    })
+    .catch((err) => {
+      if (isUniqueViolation(err, 'username')) throw new Error('Username sudah dipakai');
+      if (isUniqueViolation(err, 'email')) throw new Error('Email sudah dipakai akun lain');
+      throw err;
+    });
 
   return user;
 };
@@ -79,6 +89,8 @@ export const loginUser = async (body) => {
       email: true,
       school: true,
       role: true,
+      // Dipakai form pendaftaran kolektif saat pendaftar ikut sebagai peserta
+      birthDate: true,
     },
   });
 
@@ -95,6 +107,8 @@ export const getUserProfile = async (id) => {
       email: true,
       school: true,
       role: true,
+      // Dipakai form pendaftaran kolektif saat pendaftar ikut sebagai peserta
+      birthDate: true,
     },
   });
 

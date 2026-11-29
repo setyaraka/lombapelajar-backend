@@ -48,6 +48,8 @@ model PaymentProof {
   status         PaymentStatus @default(PENDING)
   uploadedAt     DateTime      @default(now())
   fileKey        String
+  // Alasan dari admin saat menolak bukti (dikosongkan lagi saat upload ulang)
+  rejectionReason String?
   registrations  Registration  @relation(fields: [registrationId], references: [id])
 }
 
@@ -91,7 +93,9 @@ model User {
   activityLogs  ExamActivityLog[]
   participantProfile Participant?
   collectiveGroups   CollectiveGroup[]
-  collectiveStudent  CollectiveStudent?
+  // Siswa kolektif yang memakai akun ini (akun buatan ACC, atau pendaftar
+  // yang ikut sebagai peserta di rombongannya sendiri - bisa di banyak lomba)
+  collectiveStudents CollectiveStudent[]
 }
 
 model Exam {
@@ -328,6 +332,8 @@ model CollectivePayment {
   totalAmount        Int
   fileKey            String
   status             PaymentStatus @default(PENDING)
+  // Alasan dari admin saat menolak bukti (dikosongkan lagi saat upload ulang)
+  rejectionReason    String?
   uploadedAt         DateTime      @default(now())
   reviewedAt         DateTime?
   createdAt          DateTime      @default(now())
@@ -349,7 +355,10 @@ model CollectiveStudent {
   // Password awal (plain) supaya pendaftar bisa membagikan ke siswa.
   // Yang dipakai untuk login tetap hash di User.password.
   initialPassword String?
-  userId          String?  @unique
+  // Pendaftar yang ikut sebagai peserta: memakai akun pendaftar sendiri
+  // (userId terisi sejak dibuat), tidak dibuatkan akun baru saat ACC.
+  isRegistrant    Boolean  @default(false)
+  userId          String?
   registrationId  String?  @unique
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
@@ -361,6 +370,7 @@ model CollectiveStudent {
 
   @@index([groupId])
   @@index([paymentId])
+  @@index([userId])
 }
 
 enum DiscountType {

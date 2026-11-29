@@ -36,12 +36,20 @@ export const updateStatus = async (req, res) => {
   try {
     const { id } = req.params;
     const { status } = req.body;
+    const rejectionReason = String(req.body.rejectionReason ?? '').trim();
 
     if (!['VERIFIED', 'REJECTED'].includes(status)) {
       return res.status(400).json({ message: 'Invalid status' });
     }
+    if (status === 'REJECTED' && !rejectionReason) {
+      return res.status(400).json({ message: 'Alasan penolakan wajib diisi' });
+    }
 
-    const result = await service.updateRegistrationStatus({ id, status });
+    const result = await service.updateRegistrationStatus({
+      id,
+      status,
+      rejectionReason: rejectionReason.slice(0, 300),
+    });
 
     res.json(result);
   } catch (err) {
